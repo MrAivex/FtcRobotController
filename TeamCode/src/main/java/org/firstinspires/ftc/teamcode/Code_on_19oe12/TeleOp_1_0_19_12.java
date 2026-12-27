@@ -79,20 +79,23 @@ public class TeleOp_1_0_19_12 extends OpMode {
     // AprilTags
         // === APRILTAG ЛОКАЛИЗАЦИЯ ===
     private AprilTagLocator tagLocator;
-    private FieldState fieldState;
 
         // Параметры коррекции
     private static final double CORRECTION_WEIGHT = 0.1;
     private static final int CORRECTION_INTERVAL = 10;
     private int correctionCounter = 0;
-    private boolean firstTagDetected = false;  // флаг: была ли первая детекция после старта
+    private boolean absolutePoseKnown = false; // полевая привязка, не просто локальная одометрия
+    private Pose2d pendingInitialPose;
+    private long pendingInitialTimeNanos;
+    private static final long INITIAL_CONFIRMATION_WINDOW_NS = 1_000_000_000L;
+    private static final double MAX_CORRECTION_DISTANCE = 24.0; // дюймы, предварительно
+    private static final double MAX_CORRECTION_ANGLE = Math.toRadians(35); // предварительно
 
-        // Параметры камеры (ЗАМЕНИТЕ НА РЕАЛЬНЫЕ ЗАМЕРЫ)
-    private static final double CAM_OFFSET_X = 0.0;
-    private static final double CAM_OFFSET_Y = 0.0;
-    private static final double CAM_HEIGHT = 0.0;
-    private static final double CAM_PITCH = 43;
-    private static final double HEIGHT_THRESHOLD = 40.0;
+    // Предварительные замеры: см; преобразуем в дюймы Road Runner при передаче.
+    private static final double CAM_OFFSET_X = 8.0 / 2.54;
+    private static final double CAM_OFFSET_Y = 0.0; // пока считаем камеру по центру
+    private static final double CAM_HEIGHT = 21.0 / 2.54;
+    private static final double CAM_PITCH = 43.0; // вверх от горизонтали
     private static final double IN_PER_TICK = 0.001987; //калибровка через pintpointtunner
     private ShootingHintCalculator hintCalculator;
 
@@ -144,56 +147,82 @@ public class TeleOp_1_0_19_12 extends OpMode {
         voltageSensor = hardwareMap.voltageSensor.iterator().next();
         // AprilTags
 
-        fieldState = new FieldState("Автоопределение высоты");
-        // Формат: addTag(id, lowX, lowY, highX, highY, heading)
-        // ЗАМЕНИТЕ НА РЕАЛЬНЫЕ ID И КООРДИНАТЫ ВАШЕГО СЕЗОНА
-        fieldState.addTag(30, 0, 0, 13.11, 6.26, Math.toRadians(90));
-        fieldState.addTag(31, 0, 0, 13.11, 10, Math.toRadians(90));
-        fieldState.addTag(32, 0,   0.0, 13.11,   15.51, Math.toRadians(90));
-        fieldState.addTag(33,  0, 0,  13.11, 19.25, Math.toRadians(90));
-        fieldState.addTag(34,  0, 0,  -13.11, 19.25, Math.toRadians(90));
-        fieldState.addTag(35,  0,   0.0,  -13.11,   15.51, Math.toRadians(90));
-        fieldState.addTag(36, 0, 0, -13.11, 10, Math.toRadians(90));
-        fieldState.addTag(37, 0, 0, -13.11, 6.26, Math.toRadians(90));
-        fieldState.addTag(38, 0,   0, -13.11,   -6.26, Math.toRadians(90));
-        fieldState.addTag(39,  0, 0,  -13.11, -10, Math.toRadians(90));
-        fieldState.addTag(40,  0, 0,  -13.11, -15.51, Math.toRadians(90));
-        fieldState.addTag(41,  0,   0,  -13.11,   19.25, Math.toRadians(90));
-        fieldState.addTag(42, 0, 0, 13.11, -19.25, Math.toRadians(90));
-        fieldState.addTag(43, 0, 0, 13.11, -15.51, Math.toRadians(90));
-        fieldState.addTag(44, 0,   0, 13.11,   -10, Math.toRadians(90));
-        fieldState.addTag(45,  0, 0,  13.11, -6.26, Math.toRadians(90));
-        fieldState.setHeightThreshold(HEIGHT_THRESHOLD);
-
-        // Инициализация AprilTag локатора
-        tagLocator = new AprilTagLocator(hardwareMap, telemetry, fieldState,
-                CAM_OFFSET_X, CAM_OFFSET_Y, CAM_HEIGHT, CAM_PITCH, HEIGHT_THRESHOLD);
+        tagLocator = new AprilTagLocator(hardwareMap, telemetry,
+                CAM_OFFSET_X, CAM_OFFSET_Y, CAM_HEIGHT, CAM_PITCH);
+        tagLocator.initCamera();
 
         hintCalculator = new ShootingHintCalculator();
         shootingProfile = new ShootingProfile();
 
-        // БЛОКИРУЮЩИЙ поиск тега до старта (ждёт до 10 секунд)
-        Pose2d initialPose = tagLocator.findInitialPose();
-        // findInitialPose() никогда не возвращает null — если тег не найден, возвращает (0,0,0)
+        // Не блокируем INIT в ожидании камеры. Pinpoint пока в локальной системе.
+        Pose2d initialPose = new Pose2d(0, 0, 0);
         drive = new MecanumDrive(hardwareMap, initialPose,
                 new PinpointLocalizer(hardwareMap, IN_PER_TICK, initialPose));
-
-        /*
-        // Одометрия
-        double startX = 0;                          // X в дюймах
-        double startY = 0;                          // Y в дюймах
-        double startHeadingRad = Math.toRadians(0); // Угол в радианах
-
-        Pose2d initialPose = new Pose2d(startX, startY, startHeadingRad);
-        drive = new MecanumDrive(hardwareMap, initialPose);
-        */
     }
+
+    @Override
+    public void init_loop() {
+        updateLocalization(true);
+        telemetry.addData("Локализация", absolutePoseKnown
+                ? "Абсолютная привязка" : "Ожидание двух согласованных кадров");
+        telemetry.addData("Камера", tagLocator.getStatus());
+        telemetry.update();
+    }
+
+    // Одометрия обновляется ровно один раз на цикл, до чтения камеры.
+    private void updateLocalization(boolean initializing) {
+        drive.updatePoseEstimate();
+        if (!initializing && ++correctionCounter < CORRECTION_INTERVAL) return;
+        correctionCounter = 0;
+        Pose2d cameraPose = tagLocator.getCorrectionPose();
+        if (cameraPose == null) return;
+
+        Pose2d odomPose = drive.localizer.getPose();
+        if (!absolutePoseKnown) {
+            // Два согласованных новых кадра защищают от одиночной ложной привязки.
+            // Во время движения переносим предыдущую гипотезу с учётом одометрии:
+            // проверяем не сами позы, а поправку field <- odometry.
+            Pose2d offset = cameraPose.times(odomPose.inverse());
+            long now = System.nanoTime();
+            if (pendingInitialPose != null && now - pendingInitialTimeNanos <= INITIAL_CONFIRMATION_WINDOW_NS &&
+                    Math.hypot(offset.position.x - pendingInitialPose.position.x,
+                            offset.position.y - pendingInitialPose.position.y) <= 8.0 &&
+                    Math.abs(AprilTagLocator.wrap(offset.heading.toDouble()
+                            - pendingInitialPose.heading.toDouble())) <= Math.toRadians(15)) {
+                drive.localizer.setPose(cameraPose);
+                absolutePoseKnown = true;
+                pendingInitialPose = null;
+                telemetry.addData("Коррекция", "Первая абсолютная привязка");
+            } else {
+                pendingInitialPose = offset;
+                pendingInitialTimeNanos = now;
+            }
+            return;
+        }
+
+        // После первой привязки крупные выбросы камеры не сдвигают координаты резко.
+        double dx = cameraPose.position.x - odomPose.position.x;
+        double dy = cameraPose.position.y - odomPose.position.y;
+        double dh = AprilTagLocator.wrap(cameraPose.heading.toDouble() - odomPose.heading.toDouble());
+        telemetry.addData("Расхождение камеры", "%.1f in, %.1f°",
+                Math.hypot(dx, dy), Math.toDegrees(dh));
+        if (Math.hypot(dx, dy) > MAX_CORRECTION_DISTANCE || Math.abs(dh) > MAX_CORRECTION_ANGLE) {
+            telemetry.addData("Коррекция", "Выброс отклонён");
+            return;
+        }
+        double weight = initializing ? 1.0 : CORRECTION_WEIGHT;
+        drive.localizer.setPose(new Pose2d(odomPose.position.x + weight * dx,
+                odomPose.position.y + weight * dy, odomPose.heading.toDouble() + weight * dh));
+        telemetry.addData("Коррекция", "Применена");
+    }
+
     /**
      * Расчёт мощности для поддержания целевых оборотов.
      * Использует встроенный getVelocity() (тики/сек) вместо ручного подсчёта.
      */
     @Override
     public void loop() {
+        updateLocalization(false);
 
         // Управление передвижением с геймпада
         double left_stick_y = gamepad1.left_stick_y;
@@ -208,7 +237,10 @@ public class TeleOp_1_0_19_12 extends OpMode {
         // Мотор и серва пушки
         // === ПЕРЕКЛЮЧЕНИЕ РЕЖИМА СТРЕЛЬБЫ (кнопка BACK) ===
         if (gamepad1.back && !backWasPressed) {
-            autoShootingMode = !autoShootingMode;
+            // Авто-расчёт требует абсолютных координат, а не временного нуля.
+            if (autoShootingMode) autoShootingMode = false;
+            else if (absolutePoseKnown) autoShootingMode = true;
+            else telemetry.addData("Авто-режим", "Нет привязки к полю");
             if (autoShootingMode) {
                 // При переходе в авто — сбрасываем ручные значения
                 motorPushkaPower = 0.5;
@@ -324,57 +356,24 @@ public class TeleOp_1_0_19_12 extends OpMode {
             motorZaxvat.setPower(0.0);
         }
 
-        // AprilTags
-
-        correctionCounter++;
-        if (correctionCounter >= CORRECTION_INTERVAL) {
-            correctionCounter = 0;
-            Pose2d cameraPose = tagLocator.getCorrectionPose();
-            if (cameraPose != null) {
-                if (!firstTagDetected) {
-                    // ПЕРВАЯ детекция после старта — принимаем координаты камеры как есть, без усреднения
-                    drive.localizer.setPose(cameraPose);
-                    firstTagDetected = true;
-                    telemetry.addData("Первая детекция", "Принята без усреднения");
-                } else {
-                    // Последующие детекции — взвешенное усреднение с одометрией
-                    drive.updatePoseEstimate();
-                    Pose2d odomPose = drive.localizer.getPose();
-                    double correctedX = odomPose.position.x * (1 - CORRECTION_WEIGHT)
-                            + cameraPose.position.x * CORRECTION_WEIGHT;
-                    double correctedY = odomPose.position.y * (1 - CORRECTION_WEIGHT)
-                            + cameraPose.position.y * CORRECTION_WEIGHT;
-                    double odomSin = Math.sin(odomPose.heading.toDouble());
-                    double odomCos = Math.cos(odomPose.heading.toDouble());
-                    double camSin  = Math.sin(cameraPose.heading.toDouble());
-                    double camCos  = Math.cos(cameraPose.heading.toDouble());
-                    double correctedSin = odomSin * (1 - CORRECTION_WEIGHT) + camSin * CORRECTION_WEIGHT;
-                    double correctedCos = odomCos * (1 - CORRECTION_WEIGHT) + camCos * CORRECTION_WEIGHT;
-                    double correctedHeading = Math.atan2(correctedSin, correctedCos);
-                    Pose2d correctedPose = new Pose2d(correctedX, correctedY, correctedHeading);
-                    drive.localizer.setPose(correctedPose);
-                    telemetry.addData("Коррекция", "Применена (усреднение)");
-                }
-            } else {
-                telemetry.addData("Коррекция", "Теги не видны");
-            }
-        }
-
-        // Одометрия
-        drive.updatePoseEstimate();
         Pose2d currentPose = drive.localizer.getPose();
 
         // Вывод данных
+        telemetry.addData("Локализация", absolutePoseKnown
+                ? "Абсолютная привязка" : "Локальная одометрия (не координаты поля)");
+        telemetry.addData("Камера", tagLocator.getStatus());
         telemetry.addData("X (сантиметры)", "%.2f", currentPose.position.x * 2.54);
         telemetry.addData("Y (сантиметры)", "%.2f", currentPose.position.y * 2.54);
         telemetry.addData("Угол (градусы)", "%.1f°", Math.toDegrees(currentPose.heading.toDouble()));
         telemetry.addData("", "");
 
         // === ПОДСКАЗКА ДЛЯ СТРЕЛЬБЫ ===
-        ShootingHint hint = hintCalculator.calculate(currentPose);
-        telemetry.addData("Позиция", hint.getStatusText());
-        if (!hint.isGood) {
-            telemetry.addData("Сдвинуться", hint.getMovementText());
+        if (absolutePoseKnown) {
+            ShootingHint hint = hintCalculator.calculate(currentPose);
+            telemetry.addData("Позиция", hint.getStatusText());
+            if (!hint.isGood) telemetry.addData("Сдвинуться", hint.getMovementText());
+        } else {
+            telemetry.addData("Позиция", "Нет привязки к полю");
         }
 
         telemetry.addData("", "");
