@@ -5,6 +5,7 @@ import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.CRServo;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.configuration.typecontainers.MotorConfigurationType;
 import com.qualcomm.robotcore.hardware.Servo;
 import com.acmerobotics.roadrunner.Pose2d;
 
@@ -166,6 +167,7 @@ public class TeleOp_1_0_19_12 extends OpMode {
         telemetry.addData("Локализация", absolutePoseKnown
                 ? "Абсолютная привязка" : "Ожидание двух согласованных кадров");
         telemetry.addData("Камера", tagLocator.getStatus());
+        reportShooterEncoderTelemetry();
         telemetry.update();
     }
 
@@ -388,8 +390,35 @@ public class TeleOp_1_0_19_12 extends OpMode {
             telemetry.addData("Ручная серва", "%.2f", servoPushkaPosition * 0.25);
         }
 
+        reportShooterEncoderTelemetry();
         telemetry.update();
     }
+    /**
+     * Диагностика перед включением PID: ничего не записывает в мотор.
+     * RPM относится к выходному валу выбранного в Robot Configuration мотора.
+     * Если фактическая модель не совпадает с конфигурацией, RPM неверны.
+     */
+    private void reportShooterEncoderTelemetry() {
+        MotorConfigurationType motorType = motorPushka.getMotorType();
+        double ticksPerRev = motorType.getTicksPerRev();
+        double maxRpm = motorType.getMaxRPM();
+        double ticksPerSec = motorPushka.getVelocity();
+
+        telemetry.addData("Пушка: конфиг (тики/об)", "%.2f", ticksPerRev);
+        telemetry.addData("Пушка: конфиг (макс. RPM)", "%.1f", maxRpm);
+        telemetry.addData("Пушка: энкодер (тики)", motorPushka.getCurrentPosition());
+        telemetry.addData("Пушка: скорость (тики/с)", "%.1f", ticksPerSec);
+
+        if (Double.isFinite(ticksPerRev) && ticksPerRev > 0 && Double.isFinite(ticksPerSec)) {
+            telemetry.addData("Пушка: RPM по конфигу", "%.1f",
+                    Math.abs(ticksPerSec) * 60.0 / ticksPerRev);
+        } else {
+            telemetry.addData("Пушка: RPM по конфигу", "Некорректные данные");
+        }
+        telemetry.addData("Пушка: заданная мощность", "%.2f", motorPushka.getPower());
+        telemetry.addData("Пушка: регулятор", "Открытый контур (PID не активирован)");
+    }
+
     private double computePushkaPower() {
         double ticksPerSec = motorPushka.getVelocity();
         currentRPM = ticksPerSec * 60.0 / TICKS_PER_REV;
