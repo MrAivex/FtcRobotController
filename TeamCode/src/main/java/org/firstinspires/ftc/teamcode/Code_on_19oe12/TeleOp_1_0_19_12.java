@@ -9,6 +9,7 @@ import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.configuration.typecontainers.MotorConfigurationType;
 import com.qualcomm.robotcore.hardware.Servo;
 import com.acmerobotics.roadrunner.Pose2d;
+import com.acmerobotics.roadrunner.PoseVelocity2d;
 
 import org.firstinspires.ftc.teamcode.RoadRunner.MecanumDrive;
 import org.firstinspires.ftc.teamcode.RoadRunner.PinpointLocalizer;
@@ -65,6 +66,9 @@ public class TeleOp_1_0_19_12 extends OpMode {
     private MecanumDrive drive;
     private PinpointLocalizer pinpoint;
     private boolean odometryReady;
+    private double angularVelocity = Double.NaN;
+    private AutoTurnController autoTurn;
+    private AutoTurnController.Output turnOutput;
 
     // AprilTags
         // === APRILTAG ЛОКАЛИЗАЦИЯ ===
@@ -164,13 +168,16 @@ public class TeleOp_1_0_19_12 extends OpMode {
         telemetry.addData("Локализация", absolutePoseKnown
                 ? "Абсолютная привязка" : "Ожидание двух согласованных кадров");
         telemetry.addData("Камера", tagLocator.getStatus());
+        telemetry.addData("Автодоворот (INIT)", AutoTurnTuning.snapshot().valid()
+                ? "Параметры заданы" : "Заблокирован: проверь POLARITY/параметры");
         reportShooterEncoderTelemetry();
         telemetry.update();
     }
 
     // Одометрия обновляется ровно один раз на цикл, до чтения камеры.
     private void updateLocalization(boolean initializing) {
-        drive.updatePoseEstimate();
+        PoseVelocity2d velocity = drive.updatePoseEstimate();
+        angularVelocity = velocity != null ? velocity.angVel : Double.NaN;
         odometryReady = pinpoint.driver.getDeviceStatus() == GoBildaPinpointDriver.DeviceStatus.READY;
         Pose2d odomPose = drive.localizer.getPose();
         if (!odometryReady || !isFinitePose(odomPose)) {
@@ -285,11 +292,14 @@ public class TeleOp_1_0_19_12 extends OpMode {
             return;
         }
         autoSetpoint = candidate;
-        autoStatus = "Уставка рассчитана (поворот вручную)";
+        autoStatus = "Уставка рассчитана";
     }
 
     @Override
     public void start() {
+        // Фиксируем проверяемые настройки на весь текущий запуск.
+        autoTurn = new AutoTurnController(AutoTurnTuning.snapshot());
+        turnOutput = null;
         // Нажатие в INIT не должно запускать механизмы при START.
         bWasPressed = gamepad1.b;
         aWasPressed = gamepad1.a;
@@ -302,28 +312,70 @@ public class TeleOp_1_0_19_12 extends OpMode {
         rightBumperWasPressed = gamepad1.right_bumper;
     }
 
-    @Override
-    public void loop() {
-        updateLocalization(false);
-
-        // Управление передвижением с геймпада
-        double left_stick_y = gamepad1.left_stick_y;
-        double left_stick_x = gamepad1.left_stick_x;
+    private void updateDrive(boolean modeChanged) {
+        double y = gamepad1.left_stick_y;
+        double x = gamepad1.left_stick_x;
         double rotate = gamepad1.right_stick_x;
-
-        double lb = left_stick_x + left_stick_y - rotate;
-        double lf = left_stick_y - left_stick_x - rotate;
-        double rf = left_stick_x + left_stick_y + rotate;
-        double rb = left_stick_y - left_stick_x + rotate;
+        boolean manual = AutoTurnController.manualOverride(x, y, rotate);
+        int targetId = currentHint != null && alliance != null
+                ? 2 * alliance.ordinal() + (upperSides[alliance.ordinal()] > 0 ? 2 : 1) : 0;
+        turnOutput = autoTurn.update(gamepad1.right_trigger, manual, modeChanged,
+                currentHint != null && absolutePoseKnown && odometryReady,
+                targetId, currentHint != null ? currentHint.headingError : Double.NaN,
+                angularVelocity, System.nanoTime() / 1e9);
+        if (turnOutput.active) {
+            // Автодоворот строго на месте. Подача и мотор пушки не затрагиваются.
+            x = y = 0;
+            rotate = turnOutput.turn;
+        } else if (turnOutput.status != AutoTurnController.Status.WAITING && !manual
+                && gamepad1.right_trigger > 0.15) {
+            // После отмены удерживаем ноль до отпускания, если оператор
+            // не взял шасси под ручное управление. Не переносим дрейф стиков.
+            x = y = rotate = 0;
+        }
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(rotate))
+            x = y = rotate = 0;
+        double lb = x + y - rotate;
+        double lf = y - x - rotate;
+        double rf = x + y + rotate;
+        double rb = y - x + rotate;
         double scale = Math.max(1.0, Math.max(Math.max(Math.abs(lb), Math.abs(lf)),
                 Math.max(Math.abs(rf), Math.abs(rb))));
         leftBackMotor.setPower(lb / scale);
         leftFrontMotor.setPower(lf / scale);
         rightFrontMotor.setPower(rf / scale);
         rightBackMotor.setPower(rb / scale);
+    }
 
+    private String turnStatusText() {
+        if (turnOutput == null) return "Не запущен";
+        switch (turnOutput.status) {
+            case WAITING: return "Удерживай RT";
+            case RELEASE_REQUIRED: return "Отпусти RT перед включением";
+            case DISABLED: return "Заблокирован: проверь POLARITY/параметры в INIT";
+            case MANUAL_OVERRIDE: return "Ручное управление, отпусти RT";
+            case MODE_CHANGED: return "Режим сменился, отпусти RT";
+            case TARGET_UNAVAILABLE: return "Нет достоверной цели/скорости, отпусти RT";
+            case TARGET_CHANGED: return "Ячейка сменилась, отпусти RT";
+            case TOO_FAR: return "Слишком большая угловая ошибка, подрули вручную";
+            case LOOP_TIMEOUT: return "Задержка цикла, отпусти RT";
+            case ATTEMPT_TIMEOUT: return "Истекло время попытки, отпусти RT";
+            case TURNING: return "Доворот";
+            case SETTLING: return "Стабилизация";
+            case ALIGNED: return "Направление стабильно (не готовность пушки)";
+            default: return "Неизвестно";
+        }
+    }
+
+    @Override
+    public void loop() {
+        updateLocalization(false);
+
+        // Сначала получаем актуальную геометрию и фронт переключения режима.
         updateShootingSolution();
         boolean modeChanged = gamepad1.back && !backWasPressed;
+        updateDrive(modeChanged);
+
         if (modeChanged) {
             autoShootingMode = !autoShootingMode;
             // При переходе между режимами требуется отдельное включение B.
@@ -433,6 +485,10 @@ public class TeleOp_1_0_19_12 extends OpMode {
         telemetry.addData("Альянс", alliance == null ? "Не выбран" : alliance);
         telemetry.addData("Pinpoint", odometryReady ? "READY" : "Не готов");
         telemetry.addData("Авто-расчёт", autoStatus);
+        telemetry.addData("Автодоворот (RT)", turnStatusText());
+        telemetry.addData("Угловая скорость (град/с)", "%.1f", Math.toDegrees(angularVelocity));
+        if (turnOutput != null && turnOutput.active)
+            telemetry.addData("Команда поворота", "%.3f", turnOutput.turn);
         if (currentHint != null) {
             telemetry.addData("Верхняя ячейка", upperSides[alliance.ordinal()] > 0 ? "+X" : "-X");
             telemetry.addData("Горизонтальная дистанция до полосы меток", "%.1f in / %.1f cm",
