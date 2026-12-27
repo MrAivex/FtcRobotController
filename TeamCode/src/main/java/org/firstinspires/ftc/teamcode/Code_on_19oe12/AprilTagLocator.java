@@ -29,6 +29,8 @@ public final class AprilTagLocator {
     private static final double AGREEMENT_ANGLE = Math.toRadians(20);
     private final double[] cameraPositionRobot;
     private final double[][] cameraRotationRobot;
+    private final int[] observedUpperSides = new int[FieldState.Alliance.values().length];
+    private final boolean[] conflictingUpperSides = new boolean[observedUpperSides.length];
     private String status = "Камера не запущена";
 
     /**
@@ -51,21 +53,38 @@ public final class AprilTagLocator {
         for (int id = FieldState.MIN_ID; id <= FieldState.MAX_ID; id++) {
             library.addTag(id, "Tag " + id, FieldState.TAG_SIZE_INCH, DistanceUnit.INCH);
         }
-        processor = new AprilTagProcessor.Builder()
+        try {
+            processor = new AprilTagProcessor.Builder()
                 .setTagLibrary(library.build())
                 .setOutputUnits(DistanceUnit.INCH, AngleUnit.DEGREES)
                 .build();
-        portal = new VisionPortal.Builder()
+            portal = new VisionPortal.Builder()
                 .setCamera(hardwareMap.get(WebcamName.class, "Webcam 1"))
                 .addProcessor(processor)
                 .build();
-        status = "Ожидание кадра";
+            status = "Ожидание кадра";
+        } catch (RuntimeException e) {
+            portal = null;
+            processor = null;
+            status = "Камера недоступна: " + e.getClass().getSimpleName();
+        }
     }
 
     public String getStatus() { return status; }
 
+    /** Сторона верхней ячейки из последнего согласованного кадра, 0 = неизвестна. */
+    public int getObservedUpperSide(FieldState.Alliance alliance) {
+        return observedUpperSides[alliance.ordinal()];
+    }
+
+    public boolean isHiveObservationConflicting(FieldState.Alliance alliance) {
+        return conflictingUpperSides[alliance.ordinal()];
+    }
+
     /** Неблокирующая обработка каждого нового кадра не более одного раза. */
     public Pose2d getCorrectionPose() {
+        java.util.Arrays.fill(observedUpperSides, 0);
+        java.util.Arrays.fill(conflictingUpperSides, false);
         if (portal == null) return null;
         List<AprilTagDetection> detections = processor.getFreshDetections();
         if (detections == null) {
@@ -123,12 +142,20 @@ public final class AprilTagLocator {
             return null;
         }
         double x = 0, y = 0, sin = 0, cos = 0;
+
         for (Candidate p : best) {
+            int alliance = FieldState.allianceForTag(p.id).ordinal();
+            int side = FieldState.sideForTag(p.id) * (p.high ? 1 : -1);
+            if (observedUpperSides[alliance] != 0 && observedUpperSides[alliance] != side)
+                conflictingUpperSides[alliance] = true;
+            observedUpperSides[alliance] = side;
             x += p.x;
             y += p.y;
             sin += Math.sin(p.heading);
             cos += Math.cos(p.heading);
         }
+        for (int i = 0; i < conflictingUpperSides.length; i++)
+            if (conflictingUpperSides[i]) observedUpperSides[i] = 0;
         status = "Принято тегов: " + best.size() + "/" + candidates.size();
         return new Pose2d(x / best.size(), y / best.size(), Math.atan2(sin, cos));
     }
@@ -136,8 +163,8 @@ public final class AprilTagLocator {
     Candidate estimate(int id, double[] translation, double[][] rotation) {
         if (!FieldState.hasTag(id) || !finite(translation) || translation[2] <= 0
                 || !isRotation(rotation)) return null;
-        Candidate low = solve(FieldState.getTag(id, false), translation, rotation);
-        Candidate high = solve(FieldState.getTag(id, true), translation, rotation);
+        Candidate low = solve(id, FieldState.getTag(id, false), translation, rotation);
+        Candidate high = solve(id, FieldState.getTag(id, true), translation, rotation);
         // При правильном наблюдении только одна из двух поз согласуется с горизонтальным роботом.
         if (low != null && high != null) return null;
         return low != null ? low : high;
@@ -147,7 +174,7 @@ public final class AprilTagLocator {
      * T_field_robot = T_field_tag * inverse(T_camera_tag) * inverse(T_robot_camera).
      * Вектор translation задан от центра объектива до тега в нативных осях камеры.
      */
-    private Candidate solve(FieldState.TagLocation tag, double[] translation, double[][] rotation) {
+    private Candidate solve(int id, FieldState.TagLocation tag, double[] translation, double[][] rotation) {
         double[][] fieldCamera = multiply(tag.rotation, transpose(rotation));
         double[][] fieldRobot = multiply(fieldCamera, transpose(cameraRotationRobot));
         double[] cameraOffset = multiply(fieldCamera, translation);
@@ -161,14 +188,16 @@ public final class AprilTagLocator {
                 || tilt > MAX_TILT_ERROR || Math.abs(robot[2]) > MAX_HEIGHT_ERROR
                 || Math.abs(robot[0]) > MAX_FIELD_COORD || Math.abs(robot[1]) > MAX_FIELD_COORD)
             return null;
-        return new Candidate(robot[0], robot[1], heading, robot[2], tilt, tag.high);
+        return new Candidate(id, robot[0], robot[1], heading, robot[2], tilt, tag.high);
     }
 
     static final class Candidate {
         final double x, y, heading, heightError, tiltError, score;
         final boolean high;
+        final int id;
 
-        Candidate(double x, double y, double heading, double heightError, double tiltError, boolean high) {
+        Candidate(int id, double x, double y, double heading, double heightError, double tiltError, boolean high) {
+            this.id = id;
             this.x = x;
             this.y = y;
             this.heading = heading;
@@ -229,3 +258,4 @@ public final class AprilTagLocator {
         }
     }
 }
+

@@ -1,5 +1,6 @@
 package org.firstinspires.ftc.teamcode.Code_on_19oe12;
 
+import com.qualcomm.hardware.gobilda.GoBildaPinpointDriver;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.CRServo;
@@ -62,6 +63,8 @@ public class TeleOp_1_0_19_12 extends OpMode {
 
     // Одометрия
     private MecanumDrive drive;
+    private PinpointLocalizer pinpoint;
+    private boolean odometryReady;
 
     // AprilTags
         // === APRILTAG ЛОКАЛИЗАЦИЯ ===
@@ -90,8 +93,14 @@ public class TeleOp_1_0_19_12 extends OpMode {
     private ShootingProfile shootingProfile;
     private boolean autoShootingMode = false;  // false = ручной, true = по позиции
     private boolean backWasPressed = false;    // для переключения режима
-    private double autoPower = 0.0;            // рассчитанная авто-мощность
-    private double autoServoPos = 0.5;         // рассчитанный авто-угол сервы
+    private FieldState.Alliance alliance;
+    private final int[] upperSides = new int[FieldState.Alliance.values().length];
+    private final long[] upperSeenNs = new long[upperSides.length];
+    // Программный таймаут актуальности наблюдения; проверить при реальных переворотах.
+    private static final long HIVE_OBSERVATION_TIMEOUT_NS = INITIAL_CONFIRMATION_WINDOW_NS;
+    private ShootingHint currentHint;
+    private ShootingProfile.Setpoint autoSetpoint;
+    private String autoStatus = "Нет автоуставки";
 
     public void init() {
 
@@ -141,13 +150,17 @@ public class TeleOp_1_0_19_12 extends OpMode {
 
         // Не блокируем INIT в ожидании камеры. Pinpoint пока в локальной системе.
         Pose2d initialPose = new Pose2d(0, 0, 0);
-        drive = new MecanumDrive(hardwareMap, initialPose,
-                new PinpointLocalizer(hardwareMap, IN_PER_TICK, initialPose));
+        pinpoint = new PinpointLocalizer(hardwareMap, IN_PER_TICK, initialPose);
+        drive = new MecanumDrive(hardwareMap, initialPose, pinpoint);
     }
 
     @Override
     public void init_loop() {
         updateLocalization(true);
+        // Выбор альянса до START, ручные клавиши в основном цикле не меняются.
+        if (gamepad1.dpad_left && !gamepad1.dpad_right) alliance = FieldState.Alliance.RED;
+        if (gamepad1.dpad_right && !gamepad1.dpad_left) alliance = FieldState.Alliance.BLUE;
+        telemetry.addData("Альянс (INIT)", alliance == null ? "LEFT красный / RIGHT синий" : alliance);
         telemetry.addData("Локализация", absolutePoseKnown
                 ? "Абсолютная привязка" : "Ожидание двух согласованных кадров");
         telemetry.addData("Камера", tagLocator.getStatus());
@@ -158,12 +171,22 @@ public class TeleOp_1_0_19_12 extends OpMode {
     // Одометрия обновляется ровно один раз на цикл, до чтения камеры.
     private void updateLocalization(boolean initializing) {
         drive.updatePoseEstimate();
+        odometryReady = pinpoint.driver.getDeviceStatus() == GoBildaPinpointDriver.DeviceStatus.READY;
+        Pose2d odomPose = drive.localizer.getPose();
+        if (!odometryReady || !isFinitePose(odomPose)) {
+            absolutePoseKnown = false;
+            pendingInitialPose = null;
+            java.util.Arrays.fill(upperSides, 0);
+            java.util.Arrays.fill(upperSeenNs, 0L);
+            // Не переносим запоздалый кадр на новую одометрическую систему.
+            tagLocator.getCorrectionPose();
+            telemetry.addData("Коррекция", "Pinpoint не готов / некорректная поза");
+            return;
+        }
         if (!initializing && ++correctionCounter < CORRECTION_INTERVAL) return;
         correctionCounter = 0;
         Pose2d cameraPose = tagLocator.getCorrectionPose();
-        if (cameraPose == null) return;
-
-        Pose2d odomPose = drive.localizer.getPose();
+        if (!isFinitePose(cameraPose)) return;
         if (!absolutePoseKnown) {
             // Два согласованных новых кадра защищают от одиночной ложной привязки.
             // Во время движения переносим предыдущую гипотезу с учётом одометрии:
@@ -177,6 +200,7 @@ public class TeleOp_1_0_19_12 extends OpMode {
                             - pendingInitialPose.heading.toDouble())) <= Math.toRadians(15)) {
                 drive.localizer.setPose(cameraPose);
                 absolutePoseKnown = true;
+                acceptHiveObservations();
                 pendingInitialPose = null;
                 telemetry.addData("Коррекция", "Первая абсолютная привязка");
             } else {
@@ -199,13 +223,85 @@ public class TeleOp_1_0_19_12 extends OpMode {
         double weight = initializing ? 1.0 : CORRECTION_WEIGHT;
         drive.localizer.setPose(new Pose2d(odomPose.position.x + weight * dx,
                 odomPose.position.y + weight * dy, odomPose.heading.toDouble() + weight * dh));
+        acceptHiveObservations();
         telemetry.addData("Коррекция", "Применена");
     }
 
-    /**
-     * Расчёт мощности для поддержания целевых оборотов.
-     * Использует встроенный getVelocity() (тики/сек) вместо ручного подсчёта.
-     */
+    private static boolean isFinitePose(Pose2d pose) {
+        return pose != null && Double.isFinite(pose.position.x)
+                && Double.isFinite(pose.position.y) && Double.isFinite(pose.heading.toDouble());
+    }
+
+    private void acceptHiveObservations() {
+        long now = System.nanoTime();
+        for (FieldState.Alliance color : FieldState.Alliance.values()) {
+            int side = tagLocator.getObservedUpperSide(color);
+            int i = color.ordinal();
+            if (tagLocator.isHiveObservationConflicting(color)) {
+                upperSides[i] = 0;
+                upperSeenNs[i] = 0;
+            } else if (side != 0) {
+                if (color == alliance && autoShootingMode && motorPushkaIsOn
+                        && upperSides[i] != 0 && upperSides[i] != side)
+                    stopShooterWithFault("Улей перевернулся, включи B повторно");
+                upperSides[i] = side;
+                upperSeenNs[i] = now;
+            }
+        }
+    }
+
+    private void updateShootingSolution() {
+        currentHint = null;
+        autoSetpoint = null;
+        if (!absolutePoseKnown || !odometryReady) {
+            autoStatus = "Нет привязки к полю";
+            return;
+        }
+        if (alliance == null) {
+            autoStatus = "Альянс не выбран в INIT";
+            return;
+        }
+        int i = alliance.ordinal();
+        if (upperSides[i] == 0 || System.nanoTime() - upperSeenNs[i] > HIVE_OBSERVATION_TIMEOUT_NS) {
+            autoStatus = "Нет свежего наблюдения верхней ячейки";
+            return;
+        }
+        currentHint = hintCalculator.calculate(drive.localizer.getPose(), alliance, upperSides[i]);
+        if (currentHint == null) {
+            autoStatus = "Некорректная геометрия";
+            return;
+        }
+        if (!shootingProfile.isCalibrated()) {
+            autoStatus = "Нет калибровки RPM/сервы";
+            return;
+        }
+        ShootingProfile.Setpoint candidate = shootingProfile.calculate(currentHint.distanceToHive);
+        if (candidate == null) {
+            autoStatus = "Вне калиброванного диапазона";
+            return;
+        }
+        if (candidate.rpm > getShooterMaxRPM()) {
+            autoStatus = "Авто RPM выше лимита профиля мотора";
+            return;
+        }
+        autoSetpoint = candidate;
+        autoStatus = "Уставка рассчитана (поворот вручную)";
+    }
+
+    @Override
+    public void start() {
+        // Нажатие в INIT не должно запускать механизмы при START.
+        bWasPressed = gamepad1.b;
+        aWasPressed = gamepad1.a;
+        xWasPressed = gamepad1.x;
+        yWasPressed = gamepad1.y;
+        backWasPressed = gamepad1.back;
+        dpadLeftWasPressed = gamepad1.dpad_left;
+        dpadRightWasPressed = gamepad1.dpad_right;
+        leftBumperWasPressed = gamepad1.left_bumper;
+        rightBumperWasPressed = gamepad1.right_bumper;
+    }
+
     @Override
     public void loop() {
         updateLocalization(false);
@@ -215,80 +311,62 @@ public class TeleOp_1_0_19_12 extends OpMode {
         double left_stick_x = gamepad1.left_stick_x;
         double rotate = gamepad1.right_stick_x;
 
-        leftBackMotor.setPower(left_stick_x + left_stick_y - rotate);
-        leftFrontMotor.setPower(left_stick_y - left_stick_x - rotate);
-        rightFrontMotor.setPower(left_stick_x + left_stick_y + rotate);
-        rightBackMotor.setPower(left_stick_y - left_stick_x + rotate);
+        double lb = left_stick_x + left_stick_y - rotate;
+        double lf = left_stick_y - left_stick_x - rotate;
+        double rf = left_stick_x + left_stick_y + rotate;
+        double rb = left_stick_y - left_stick_x + rotate;
+        double scale = Math.max(1.0, Math.max(Math.max(Math.abs(lb), Math.abs(lf)),
+                Math.max(Math.abs(rf), Math.abs(rb))));
+        leftBackMotor.setPower(lb / scale);
+        leftFrontMotor.setPower(lf / scale);
+        rightFrontMotor.setPower(rf / scale);
+        rightBackMotor.setPower(rb / scale);
 
-        // Мотор и серва пушки
-        // === ПЕРЕКЛЮЧЕНИЕ РЕЖИМА СТРЕЛЬБЫ (кнопка BACK) ===
-        if (gamepad1.back && !backWasPressed) {
-            // Авто-расчёт требует абсолютных координат, а не временного нуля.
-            if (autoShootingMode) autoShootingMode = false;
-            else if (absolutePoseKnown) autoShootingMode = true;
-            else telemetry.addData("Авто-режим", "Нет привязки к полю");
-            if (autoShootingMode) {
-                // Ручная уставка RPM сохраняется при смене режима.
-                servoPushkaPosition = 2;  // середина
-            }
+        updateShootingSolution();
+        boolean modeChanged = gamepad1.back && !backWasPressed;
+        if (modeChanged) {
+            autoShootingMode = !autoShootingMode;
+            // При переходе между режимами требуется отдельное включение B.
+            motorPushkaIsOn = false;
+            shooterLastMotionNs = 0;
+            shooterFault = null;
         }
         backWasPressed = gamepad1.back;
 
-        // === МОТОР И СЕРВА ПУШКИ ===
-        if (gamepad1.b && !bWasPressed) {
-            motorPushkaIsOn = !motorPushkaIsOn;
-            shooterFault = null;
-            shooterLastMotionNs = 0;
+        if (!modeChanged && gamepad1.b && !bWasPressed) {
+            if (autoShootingMode && autoSetpoint == null) {
+                stopShooterWithFault(autoStatus);
+            } else {
+                motorPushkaIsOn = !motorPushkaIsOn;
+                shooterFault = null;
+                shooterLastMotionNs = 0;
+            }
         }
         bWasPressed = gamepad1.b;
 
         if (autoShootingMode) {
-            // АВТО-РЕЖИМ: мощность и угол по расстоянию до улья
-            ShootingHint hint = hintCalculator.calculate(drive.localizer.getPose());
-            autoPower = shootingProfile.getPower(hint.distanceToHive);
-            autoServoPos = shootingProfile.getServoPosition(hint.distanceToHive);
-
-            servoPushka.setPosition(autoServoPos);
+            // При невалидной автоуставке не двигаем серву и не включаем мотор.
+            if (autoSetpoint != null) servoPushka.setPosition(autoSetpoint.servoPosition);
         } else {
-            // РУЧНОЙ РЕЖИМ: шаг уставки скорости выходного вала.
-            if (gamepad1.dpad_right && !dpadRightWasPressed) {
-                double maxRPM = getShooterMaxRPM();
-                if (maxRPM > 0 && targetRPM < maxRPM) {
-                    targetRPM = Math.min(maxRPM, targetRPM + SHOOTER_RPM_STEP);
-                }
-            }
+            double maxRPM = getShooterMaxRPM();
+            if (gamepad1.dpad_right && !dpadRightWasPressed && maxRPM > 0 && targetRPM < maxRPM)
+                targetRPM = Math.min(maxRPM, targetRPM + SHOOTER_RPM_STEP);
             if (gamepad1.dpad_left && !dpadLeftWasPressed) {
-                // Если уставка выше лимита, уменьшаем от реально доступной.
-                double maxRPM = getShooterMaxRPM();
                 double fromRPM = maxRPM > 0 ? Math.min(targetRPM, maxRPM) : targetRPM;
                 targetRPM = Math.max(0.0, fromRPM - SHOOTER_RPM_STEP);
             }
-
-            if (gamepad1.right_bumper && !rightBumperWasPressed) {
+            if (gamepad1.right_bumper && !rightBumperWasPressed)
                 servoPushkaPosition = Math.min(4, servoPushkaPosition + 1);
-            }
-            rightBumperWasPressed = gamepad1.right_bumper;
-            if (gamepad1.left_bumper && !leftBumperWasPressed) {
+            if (gamepad1.left_bumper && !leftBumperWasPressed)
                 servoPushkaPosition = Math.max(0, servoPushkaPosition - 1);
-            }
-            leftBumperWasPressed = gamepad1.left_bumper;
             servoPushka.setPosition(servoPushkaPosition * 0.25);
         }
-
+        // Фронты кнопок запоминаем в обоих режимах.
+        rightBumperWasPressed = gamepad1.right_bumper;
+        leftBumperWasPressed = gamepad1.left_bumper;
         dpadRightWasPressed = gamepad1.dpad_right;
         dpadLeftWasPressed = gamepad1.dpad_left;
         updateShooterMotor();
-
-        if (gamepad1.left_bumper && !rightBumperWasPressed) {
-            servoPushkaPosition = Math.min(4, servoPushkaPosition + 1);
-        }
-        rightBumperWasPressed = gamepad2.left_bumper;
-
-        if (gamepad1.right_bumper && !leftBumperWasPressed) {
-            servoPushkaPosition = Math.max(0, servoPushkaPosition - 1);
-        }
-        leftBumperWasPressed = gamepad1.right_bumper;
-        servoPushka.setPosition(servoPushkaPosition * 0.25);
 
         // Мотор и серва туннеля
         if (gamepad1.dpad_up) {
@@ -352,22 +430,22 @@ public class TeleOp_1_0_19_12 extends OpMode {
         telemetry.addData("Угол (градусы)", "%.1f°", Math.toDegrees(currentPose.heading.toDouble()));
         telemetry.addData("", "");
 
-        // === ПОДСКАЗКА ДЛЯ СТРЕЛЬБЫ ===
-        if (absolutePoseKnown) {
-            ShootingHint hint = hintCalculator.calculate(currentPose);
-            telemetry.addData("Позиция", hint.getStatusText());
-            if (!hint.isGood) telemetry.addData("Сдвинуться", hint.getMovementText());
-        } else {
-            telemetry.addData("Позиция", "Нет привязки к полю");
+        telemetry.addData("Альянс", alliance == null ? "Не выбран" : alliance);
+        telemetry.addData("Pinpoint", odometryReady ? "READY" : "Не готов");
+        telemetry.addData("Авто-расчёт", autoStatus);
+        if (currentHint != null) {
+            telemetry.addData("Верхняя ячейка", upperSides[alliance.ordinal()] > 0 ? "+X" : "-X");
+            telemetry.addData("Горизонтальная дистанция до полосы меток", "%.1f in / %.1f cm",
+                    currentHint.distanceToHive, currentHint.distanceToHive * 2.54);
+            telemetry.addData("Направление цели", "%.1f°", Math.toDegrees(currentHint.fieldBearing));
+            telemetry.addData("Повернуть робота (+ влево)", "%.1f°", Math.toDegrees(currentHint.headingError));
         }
-
-        telemetry.addData("", "");
         telemetry.addData("Режим пушки", autoShootingMode ? "АВТО" : "РУЧНОЙ");
         if (autoShootingMode) {
-            telemetry.addData("Расст. до улья", "%.1f\"",
-                    hintCalculator.calculate(drive.localizer.getPose()).distanceToHive);
-            telemetry.addData("Авто мощность", "%.2f", autoPower);
-            telemetry.addData("Авто серва", "%.2f", autoServoPos);
+            if (autoSetpoint != null) {
+                telemetry.addData("Авто RPM", "%.1f", autoSetpoint.rpm);
+                telemetry.addData("Авто серва", "%.3f", autoSetpoint.servoPosition);
+            }
         } else {
             telemetry.addData("Ручная уставка (RPM)", "%.1f", targetRPM);
             telemetry.addData("Ручная серва", "%.2f", servoPushkaPosition * 0.25);
@@ -388,13 +466,12 @@ public class TeleOp_1_0_19_12 extends OpMode {
                 || !Double.isFinite(maxTicksPerSec) || maxTicksPerSec <= 0) {
             return 0.0;
         }
-        return maxTicksPerSec * 60.0 / ticksPerRev;
+        double rpm = maxTicksPerSec * 60.0 / ticksPerRev;
+        return Double.isFinite(rpm) ? rpm : 0.0;
     }
 
     private void updateShooterMotor() {
-        DcMotor.RunMode mode = autoShootingMode
-                ? DcMotor.RunMode.RUN_WITHOUT_ENCODER
-                : DcMotor.RunMode.RUN_USING_ENCODER;
+        DcMotor.RunMode mode = DcMotor.RunMode.RUN_USING_ENCODER;
         if (motorPushka.getMode() != mode) {
             motorPushka.setPower(0.0);
             motorPushka.setMode(mode);
@@ -408,9 +485,8 @@ public class TeleOp_1_0_19_12 extends OpMode {
             return;
         }
 
-        if (autoShootingMode) {
-            // Старая таблица мощности сохранена до калибровки RPM по расстоянию.
-            motorPushka.setPower(autoPower);
+        if (autoShootingMode && autoSetpoint == null) {
+            stopShooterWithFault(autoStatus);
             return;
         }
 
@@ -420,10 +496,14 @@ public class TeleOp_1_0_19_12 extends OpMode {
             return;
         }
 
-        appliedRPM = Math.min(targetRPM, maxRPM);
+        double requestedRPM = autoShootingMode ? autoSetpoint.rpm : targetRPM;
+        if (!Double.isFinite(requestedRPM) || (autoShootingMode && requestedRPM > maxRPM)) {
+            stopShooterWithFault("Недопустимая уставка RPM");
+            return;
+        }
+        appliedRPM = Math.min(requestedRPM, maxRPM);
         if (appliedRPM <= 0) {
-            motorPushka.setPower(0.0);
-            shooterLastMotionNs = 0;
+            stopShooterWithFault("Уставка RPM равна нулю");
             return;
         }
 
@@ -469,17 +549,15 @@ public class TeleOp_1_0_19_12 extends OpMode {
         if (Double.isFinite(ticksPerRev) && ticksPerRev > 0 && Double.isFinite(ticksPerSec)) {
             double measuredRPM = ticksPerSec * 60.0 / ticksPerRev;
             telemetry.addData("Пушка: RPM по конфигу", "%.1f", measuredRPM);
-            if (!autoShootingMode) {
-                telemetry.addData("Пушка: ошибка RPM", "%.1f", appliedRPM - measuredRPM);
-            }
+            if (motorPushkaIsOn) telemetry.addData("Пушка: ошибка RPM", "%.1f", appliedRPM - measuredRPM);
         } else {
             telemetry.addData("Пушка: RPM по конфигу", "Некорректные данные");
         }
         telemetry.addData("Пушка: состояние", motorPushkaIsOn ? "ВКЛ" : "ВЫКЛ");
-        telemetry.addData("Пушка: регулятор", autoShootingMode ? "Открытый контур" : "PIDF REV Hub");
+        telemetry.addData("Пушка: регулятор", "PIDF REV Hub");
+        telemetry.addData("Пушка: активная уставка RPM", "%.1f", appliedRPM);
         if (!autoShootingMode) {
             telemetry.addData("Пушка: уставка RPM", "%.1f", targetRPM);
-            telemetry.addData("Пушка: активная уставка RPM", "%.1f", appliedRPM);
             if (targetRPM > getShooterMaxRPM()) {
                 telemetry.addData("Пушка: предупреждение", "Уставка выше лимита профиля мотора");
             }
@@ -493,8 +571,16 @@ public class TeleOp_1_0_19_12 extends OpMode {
         if (motorPushka != null) {
             motorPushka.setPower(0.0);
         }
+        if (leftBackMotor != null) leftBackMotor.setPower(0);
+        if (leftFrontMotor != null) leftFrontMotor.setPower(0);
+        if (rightBackMotor != null) rightBackMotor.setPower(0);
+        if (rightFrontMotor != null) rightFrontMotor.setPower(0);
+        if (motorTunnel != null) motorTunnel.setPower(0);
+        if (servoTunnel != null) servoTunnel.setPower(0);
+        if (motorZaxvat != null) motorZaxvat.setPower(0);
         if (tagLocator != null) {
             tagLocator.close();
         }
     }
 }
+

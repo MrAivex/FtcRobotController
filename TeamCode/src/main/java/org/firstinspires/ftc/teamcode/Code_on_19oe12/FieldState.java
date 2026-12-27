@@ -23,6 +23,34 @@ public final class FieldState {
             -19.2584, -15.5084, -10.0084, -6.2584 // синяя, дальняя сторона
     };
 
+
+    public enum Alliance { RED, BLUE }
+
+    public static Alliance allianceForTag(int id) {
+        if (!hasTag(id)) throw new IllegalArgumentException("Unknown tag");
+        return id <= 37 ? Alliance.RED : Alliance.BLUE;
+    }
+
+    /** +X — дальняя сторона, -X — сторона зрителей. */
+    public static int sideForTag(int id) {
+        if (!hasTag(id)) throw new IllegalArgumentException("Unknown tag");
+        return (id <= 33 || id >= 42) ? 1 : -1;
+    }
+
+    /**
+     * Опорная точка: середина полосы AprilTag верхней ячейки (не центр проёма).
+     * Координаты из той же CAD-карты, что и локализация. Расстояния для
+     * экспериментальной таблицы должны измеряться относительно этой точки.
+     */
+    public static double[] getUpperReference(Alliance alliance, int side) {
+        if (alliance == null || (side != -1 && side != 1))
+            throw new IllegalArgumentException("Unknown hive");
+        int first = alliance == Alliance.RED ? 0 : 8;
+        double y = (TAG_Y[first] + TAG_Y[first + 1] + TAG_Y[first + 2]
+                + TAG_Y[first + 3]) / 4.0;
+        return new double[]{side * HIGH_X, y, HIGH_Z};
+    }
+
     public static boolean hasTag(int id) {
         return id >= MIN_ID && id <= MAX_ID;
     }
@@ -46,7 +74,7 @@ public final class FieldState {
      */
     public static TagLocation getTag(int id, boolean high) {
         if (!hasTag(id)) return null;
-        double side = (id <= 33 || id >= 42) ? 1.0 : -1.0;
+        double side = sideForTag(id);
         double vertical = high ? -0.5 : 0.5;
         return new TagLocation(
                 new double[]{side * (high ? HIGH_X : LOW_X), TAG_Y[id - MIN_ID],
@@ -58,3 +86,4 @@ public final class FieldState {
                 }, high);
     }
 }
+
