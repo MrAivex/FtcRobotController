@@ -30,10 +30,18 @@ public class TeleOp_1_0_19_12 extends OpMode {
     private boolean motorPushkaIsOn = false;
     // Скорость выходного вала мотор-редуктора, не колеса пушки.
     private static final double DEFAULT_SHOOTER_RPM = 1150.0;
-    private static final double SHOOTER_RPM_STEP = 50.0;
     private static final long SHOOTER_NO_MOTION_TIMEOUT_NS = 2_000_000_000L;
     private double targetRPM = DEFAULT_SHOOTER_RPM;
     private double appliedRPM = 0.0;
+    private boolean softwareShooterPI;
+    private ShooterSpeedControl.SoftwarePI shooterPI;
+    private final ShooterSpeedControl.CommandLatch shooterCommand = new ShooterSpeedControl.CommandLatch();
+    private final ShooterSpeedControl.DisplayFilter shooterDisplayFilter = new ShooterSpeedControl.DisplayFilter();
+    private double measuredShooterTicks = Double.NaN;
+    private double measuredShooterRPM = Double.NaN;
+    private double displayedShooterRPM = Double.NaN;
+    private double shooterCommandPower = 0;
+    private boolean shooterProfileLimitsDefault;
     private long shooterLastMotionNs = 0;
     private String shooterFault = null;
     private boolean dpadRightWasPressed = false;
@@ -124,6 +132,9 @@ public class TeleOp_1_0_19_12 extends OpMode {
         motorPushka.setDirection(DcMotor.Direction.REVERSE);
         motorPushka.setPower(0);
         motorPushka.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        double limit = getShooterMaxRPM();
+        shooterProfileLimitsDefault = limit > 0 && DEFAULT_SHOOTER_RPM > limit;
+        if (limit > 0) targetRPM = ShooterSpeedControl.clampTarget(DEFAULT_SHOOTER_RPM, limit);
 
         servoPushka = hardwareMap.get(Servo.class, "servoPushka");
         servoPushka.setDirection(Servo.Direction.REVERSE);
@@ -170,6 +181,9 @@ public class TeleOp_1_0_19_12 extends OpMode {
         telemetry.addData("Камера", tagLocator.getStatus());
         telemetry.addData("Автодоворот (INIT)", AutoTurnTuning.snapshot().valid()
                 ? "Параметры заданы" : "Заблокирован: проверь POLARITY/параметры");
+        telemetry.addData("Пушка: выбор на START", ShooterTuning.USE_SOFTWARE_PI
+                ? "Программный PI" : "PIDF REV Hub");
+        sampleShooterEncoder();
         reportShooterEncoderTelemetry();
         telemetry.update();
     }
@@ -299,6 +313,16 @@ public class TeleOp_1_0_19_12 extends OpMode {
     public void start() {
         // Фиксируем проверяемые настройки на весь текущий запуск.
         autoTurn = new AutoTurnController(AutoTurnTuning.snapshot());
+        softwareShooterPI = ShooterTuning.USE_SOFTWARE_PI;
+        shooterPI = null;
+        if (softwareShooterPI) {
+            try {
+                shooterPI = new ShooterSpeedControl.SoftwarePI(ShooterTuning.KP, ShooterTuning.KI);
+            } catch (IllegalArgumentException e) {
+                shooterFault = "Некорректные коэффициенты PI; выбери Hub или исправь настройки";
+            }
+        }
+        shooterCommand.reset();
         turnOutput = null;
         // Нажатие в INIT не должно запускать механизмы при START.
         bWasPressed = gamepad1.b;
@@ -401,11 +425,10 @@ public class TeleOp_1_0_19_12 extends OpMode {
             if (autoSetpoint != null) servoPushka.setPosition(autoSetpoint.servoPosition);
         } else {
             double maxRPM = getShooterMaxRPM();
-            if (gamepad1.dpad_right && !dpadRightWasPressed && maxRPM > 0 && targetRPM < maxRPM)
-                targetRPM = Math.min(maxRPM, targetRPM + SHOOTER_RPM_STEP);
-            if (gamepad1.dpad_left && !dpadLeftWasPressed) {
-                double fromRPM = maxRPM > 0 ? Math.min(targetRPM, maxRPM) : targetRPM;
-                targetRPM = Math.max(0.0, fromRPM - SHOOTER_RPM_STEP);
+            if (maxRPM > 0) {
+                targetRPM = ShooterSpeedControl.step(targetRPM, maxRPM,
+                        gamepad1.dpad_right && !dpadRightWasPressed,
+                        gamepad1.dpad_left && !dpadLeftWasPressed);
             }
             if (gamepad1.right_bumper && !rightBumperWasPressed)
                 servoPushkaPosition = Math.min(4, servoPushkaPosition + 1);
@@ -418,6 +441,7 @@ public class TeleOp_1_0_19_12 extends OpMode {
         leftBumperWasPressed = gamepad1.left_bumper;
         dpadRightWasPressed = gamepad1.dpad_right;
         dpadLeftWasPressed = gamepad1.dpad_left;
+        sampleShooterEncoder();
         updateShooterMotor();
 
         // Мотор и серва туннеля
@@ -527,16 +551,19 @@ public class TeleOp_1_0_19_12 extends OpMode {
     }
 
     private void updateShooterMotor() {
-        DcMotor.RunMode mode = DcMotor.RunMode.RUN_USING_ENCODER;
+        DcMotor.RunMode mode = softwareShooterPI
+                ? DcMotor.RunMode.RUN_WITHOUT_ENCODER : DcMotor.RunMode.RUN_USING_ENCODER;
         if (motorPushka.getMode() != mode) {
             motorPushka.setPower(0.0);
             motorPushka.setMode(mode);
+            resetShooterController();
             shooterLastMotionNs = 0;
         }
 
         appliedRPM = 0.0;
         if (!motorPushkaIsOn) {
             motorPushka.setPower(0.0);
+            resetShooterController();
             shooterLastMotionNs = 0;
             return;
         }
@@ -564,7 +591,7 @@ public class TeleOp_1_0_19_12 extends OpMode {
         }
 
         double ticksPerRev = motorPushka.getMotorType().getTicksPerRev();
-        double measuredTicksPerSec = motorPushka.getVelocity();
+        double measuredTicksPerSec = measuredShooterTicks;
         if (!Double.isFinite(measuredTicksPerSec)) {
             stopShooterWithFault("Некорректная скорость энкодера");
             return;
@@ -579,22 +606,55 @@ public class TeleOp_1_0_19_12 extends OpMode {
             return;
         }
 
-        // Встроенный регулятор скорости REV Hub: уставка в тиках/сек.
-        motorPushka.setVelocity(appliedRPM * ticksPerRev / 60.0);
+        // При изменении RPM не сбрасываем регулятор и не отправляем ноль.
+        if (softwareShooterPI) {
+            if (shooterPI == null) {
+                stopShooterWithFault("Некорректные коэффициенты PI");
+                return;
+            }
+            double nominalMax = motorPushka.getMotorType().getMaxRPM();
+            if (!Double.isFinite(nominalMax) || nominalMax <= 0 || !Double.isFinite(measuredShooterRPM)) {
+                stopShooterWithFault("Некорректный профиль/скорость");
+                return;
+            }
+            shooterCommandPower = shooterPI.update(appliedRPM, measuredShooterRPM, nominalMax, now / 1e9);
+            motorPushka.setPower(shooterCommandPower);
+        } else {
+            double commandTicks = ShooterSpeedControl.ticksPerSecond(appliedRPM, ticksPerRev);
+            if (!Double.isFinite(commandTicks)) {
+                stopShooterWithFault("Некорректная команда скорости");
+                return;
+            }
+            if (shooterCommand.changed(commandTicks)) motorPushka.setVelocity(commandTicks);
+        }
     }
 
     private void stopShooterWithFault(String reason) {
         motorPushka.setPower(0.0);
+        resetShooterController();
         motorPushkaIsOn = false;
         appliedRPM = 0.0;
         shooterLastMotionNs = 0;
         shooterFault = reason;
     }
 
+    private void resetShooterController() {
+        shooterCommand.reset();
+        shooterCommandPower = 0;
+        if (shooterPI != null) shooterPI.reset();
+    }
+
+    private void sampleShooterEncoder() {
+        measuredShooterTicks = motorPushka.getVelocity();
+        measuredShooterRPM = ShooterSpeedControl.rpm(measuredShooterTicks,
+                motorPushka.getMotorType().getTicksPerRev());
+        displayedShooterRPM = shooterDisplayFilter.update(measuredShooterRPM, System.nanoTime() / 1e9);
+    }
+
     private void reportShooterEncoderTelemetry() {
         MotorConfigurationType motorType = motorPushka.getMotorType();
         double ticksPerRev = motorType.getTicksPerRev();
-        double ticksPerSec = motorPushka.getVelocity();
+        double ticksPerSec = measuredShooterTicks;
 
         telemetry.addData("Пушка: конфиг (тики/об)", "%.2f", ticksPerRev);
         telemetry.addData("Пушка: конфиг (макс. RPM)", "%.1f", motorType.getMaxRPM());
@@ -603,19 +663,22 @@ public class TeleOp_1_0_19_12 extends OpMode {
         telemetry.addData("Пушка: скорость (тики/с)", "%.1f", ticksPerSec);
 
         if (Double.isFinite(ticksPerRev) && ticksPerRev > 0 && Double.isFinite(ticksPerSec)) {
-            double measuredRPM = ticksPerSec * 60.0 / ticksPerRev;
-            telemetry.addData("Пушка: RPM по конфигу", "%.1f", measuredRPM);
-            if (motorPushkaIsOn) telemetry.addData("Пушка: ошибка RPM", "%.1f", appliedRPM - measuredRPM);
+            telemetry.addData("Пушка: RPM по конфигу (сырые)", "%.1f", measuredShooterRPM);
+            telemetry.addData("Пушка: RPM по конфигу (сглаж.)", "%.1f", displayedShooterRPM);
+            if (motorPushkaIsOn) telemetry.addData("Пушка: ошибка RPM", "%.1f", appliedRPM - measuredShooterRPM);
         } else {
             telemetry.addData("Пушка: RPM по конфигу", "Некорректные данные");
         }
         telemetry.addData("Пушка: состояние", motorPushkaIsOn ? "ВКЛ" : "ВЫКЛ");
-        telemetry.addData("Пушка: регулятор", "PIDF REV Hub");
+        telemetry.addData("Пушка: регулятор", softwareShooterPI ? "Программный PI (без U-компенсации)" : "PIDF REV Hub");
+        telemetry.addData("Пушка: цель (тики/с)", "%.1f",
+                ShooterSpeedControl.ticksPerSecond(appliedRPM, ticksPerRev));
+        if (softwareShooterPI) telemetry.addData("Пушка: команда мощности", "%.3f", shooterCommandPower);
         telemetry.addData("Пушка: активная уставка RPM", "%.1f", appliedRPM);
         if (!autoShootingMode) {
             telemetry.addData("Пушка: уставка RPM", "%.1f", targetRPM);
-            if (targetRPM > getShooterMaxRPM()) {
-                telemetry.addData("Пушка: предупреждение", "Уставка выше лимита профиля мотора");
+            if (shooterProfileLimitsDefault) {
+                telemetry.addData("Пушка: предупреждение", "Профиль ограничил стартовые 1150 RPM; проверь модель/редуктор");
             }
         }
         if (shooterFault != null) {
